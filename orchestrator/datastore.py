@@ -42,6 +42,10 @@ class LeotestDatastoreMongo:
         self._tasks = self.db["tasks"]
         self._job_events = self.db["job_events"]
         self._reconcile_state = self.db["job_reconcile_state"]
+        # Research groups are managed by the website, which owns this collection.
+        # The orchestrator only reads it: to stamp new jobs and runs with the
+        # owner's group, and to decide who may read or cancel them.
+        self._group_members = self.db["group_members"]
 
         self._jobs.create_index('expire_at', expireAfterSeconds=0)
         self._runs.create_index([('jobid', ASCENDING),
@@ -64,6 +68,8 @@ class LeotestDatastoreMongo:
                                       name='job_event_query_index')
         self._reconcile_state.create_index('jobid', unique=True,
                                            name='reconcile_state_jobid_index')
+        self._jobs.create_index('group_id', sparse=True, name='job_group_index')
+        self._runs.create_index('group_id', sparse=True, name='run_group_index')
         self._users.create_index('id', name='user_id_index')
         self._users.create_index('signup_token_hash', sparse=True,
                                 name='signup_token_hash_index')
@@ -403,13 +409,58 @@ class LeotestDatastoreMongo:
 
         return (0, "user registered")
 
+    # ------------------------------------------------------------------
+    # research groups (read-only here; the website writes group_members)
+    # ------------------------------------------------------------------
+    def get_group_membership(self, userid):
+        """The research group ``userid`` belongs to, as ``{'group_id', 'group_role'}``.
+
+        ``None`` when the user is in no group. Userids are email addresses, so the
+        lookup ignores case; the website stores them lower-cased.
+        """
+        if not userid:
+            return None
+        with self.client.start_session() as session:
+            doc = self._group_members.find_one(
+                {'userid': str(userid).strip().lower()},
+                {'_id': 0, 'group_id': 1, 'group_role': 1},
+                session=session)
+        if not doc or not doc.get('group_id'):
+            return None
+        return doc
+
+    def get_job_access(self, jobid):
+        """Who a job belongs to: ``{'userid', 'group_id', 'nodeid'}``, or ``None``."""
+        with self.client.start_session() as session:
+            return self._jobs.find_one(
+                {'id': jobid},
+                {'_id': 0, 'userid': 1, 'group_id': 1, 'nodeid': 1},
+                session=session)
+
+    def _group_id_for_job(self, jobid, session=None):
+        """The group a job was stamped with when it was scheduled, if any.
+
+        A run belongs to the same group as its job, so a run started after its
+        owner left a group still lands where the experiment was planned.
+        """
+        if not jobid:
+            return None
+        job = self._jobs.find_one({'id': jobid}, {'_id': 0, 'group_id': 1},
+                                  session=session)
+        return (job or {}).get('group_id') or None
+
     # TODO: 'nodeid' is a foreign key, check for consistency
     def add_job(self, job: LeotestJob) -> None:
         """add a job"""
-        
+
         document = job.document()
         if job.created_at is not None:
             document['created_at'] = job.created_at
+        # Stamp the job with the group its owner is in now. The stamp is what
+        # links the experiment, and every run it produces, to the supervisor.
+        membership = self.get_group_membership(job.userid)
+        if membership:
+            document['group_id'] = membership['group_id']
         with self.client.start_session() as session:
             exists = self._jobs.find_one({"id": document['id']},
                                                     session=session)
@@ -474,16 +525,17 @@ class LeotestDatastoreMongo:
             else:
                 return (False, None)
 
-    def get_jobs_by_userid(self, userid):
-        """get a specific job using userid"""
+    def get_jobs_by_userid(self, userid, group_id=None):
+        """get the jobs of ``userid``; with ``group_id``, only those shared with that group"""
 
         with self.client.start_session() as session:
 
+            query = {}
             if userid:
-                res = self._jobs.find({"userid": userid}, 
-                                            session=session)
-            else:
-                res = self._jobs.find({}, session=session)
+                query["userid"] = userid
+            if group_id:
+                query["group_id"] = group_id
+            res = self._jobs.find(query, session=session)
             # TODO: res is always exists, use len(res) instead?
             jobs = []
             if res and res.explain().get("executionStats", {}).get("nReturned") > 0:
@@ -609,6 +661,10 @@ class LeotestDatastoreMongo:
                  runid, document.get('jobid'), document.get('nodeid'),
                  document.get('status'), document.get('status_message'))
         with self.client.start_session() as session:
+            # A run belongs to its job's group (see _group_id_for_job).
+            group_id = self._group_id_for_job(document.get('jobid'), session)
+            if group_id:
+                document['group_id'] = group_id
             self._runs.update_one(
                 {'runid': runid},
                 {'$set': document},
@@ -617,8 +673,21 @@ class LeotestDatastoreMongo:
         log.debug("[datastore] update_run committed runid=%s", runid)
         return (0, "updated run successfully")
     
-    def get_runs(self, runid=None, jobid=None, nodeid=None, userid=None, time_range=None, limit=None):
+    def get_runs(self, runid=None, jobid=None, nodeid=None, userid=None, time_range=None, limit=None,
+                 visible_to=None):
+        """Runs matching the filters.
+
+        ``visible_to`` is ``(userid, group_id)`` for a caller who may only see
+        their own runs and their group's; ``None`` means no such restriction.
+        """
         query = {}
+
+        if visible_to is not None:
+            caller, group_id = visible_to
+            readable = [{"userid": caller}]
+            if group_id:
+                readable.append({"group_id": group_id})
+            query["$or"] = readable
 
         if runid:
             query["runid"] = runid
@@ -646,6 +715,8 @@ class LeotestDatastoreMongo:
 
             for run in res:
                 run.pop('_id')
+                # Stored alongside the run, not part of LeotestRun.
+                run.pop('group_id', None)
                 runs.append(LeotestRun(**run))
             return runs
 
@@ -657,6 +728,9 @@ class LeotestDatastoreMongo:
         """
         insert_fields = {k: v for k, v in document.items() if k != 'runid'}
         with self.client.start_session() as session:
+            group_id = self._group_id_for_job(document.get('jobid'), session)
+            if group_id:
+                insert_fields['group_id'] = group_id
             self._runs.update_one(
                 {'runid': document['runid']},
                 {'$setOnInsert': insert_fields},

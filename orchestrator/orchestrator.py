@@ -627,6 +627,49 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         node = self._node_document_for_auth(nodeid)
         return bool(node) and self._same_user(node.get('owner'), userid)
 
+    # Machine identities read every job and run: a node fetches the jobs
+    # scheduled on it, and in server mode the runs of a client on another node.
+    _GLOBAL_READ_ROLES = (
+        LeotestUserRoles.ADMIN.value,
+        LeotestUserRoles.NODE.value,
+        LeotestUserRoles.NODE_PRIV.value,
+    )
+
+    def _has_global_read(self, userid, role):
+        return role in self._GLOBAL_READ_ROLES or self._is_leoscope_node_admin(userid)
+
+    def _caller_group_id(self, userid):
+        membership = self.db.get_group_membership(userid)
+        return membership['group_id'] if membership else None
+
+    def _can_read_record(self, userid, role, owner, group_id, nodeid=None):
+        """Who may read a job or a run: global readers, its owner, its group, and
+        whoever manages the node it runs on.
+
+        ``group_id`` is the group stamped on the record when it was created, so a
+        member who later leaves keeps access to nothing but their own records,
+        and the group keeps what was made while they were in it.
+        """
+        if self._has_global_read(userid, role):
+            return True
+        if self._same_user(owner, userid):
+            return True
+        if group_id and group_id == self._caller_group_id(userid):
+            return True
+        return bool(nodeid) and self._can_manage_node(userid, role, nodeid)
+
+    def _can_cancel_job(self, userid, role, owner, group_id):
+        """Who may delete a job: an admin, its owner, or the supervisor of its group."""
+        if role == LeotestUserRoles.ADMIN.value:
+            return True
+        if self._same_user(owner, userid):
+            return True
+        if not group_id:
+            return False
+        membership = self.db.get_group_membership(userid)
+        return bool(membership) and membership.get('group_id') == group_id \
+            and membership.get('group_role') == 'supervisor'
+
     @CheckToken(pb2.message_schedule_job_response, 
                 grpc.StatusCode.UNAUTHENTICATED, 
                 "Invalid token")
@@ -945,6 +988,17 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         log.info("[get_job_by_id] jobid=%s", jobid)
         exists, job = self.db.get_job_by_id(jobid)
 
+        # Someone who may not read the job is told it does not exist, so job
+        # ids cannot be probed.
+        if exists:
+            access = self.db.get_job_access(jobid) or {}
+            if not self._can_read_record(context.creds_userid, context.creds_role,
+                                         job.userid, access.get('group_id'),
+                                         access.get('nodeid')):
+                log.info("[get_job_by_id] jobid=%s hidden from userid=%s",
+                         jobid, context.creds_userid)
+                exists, job = False, None
+
         # BUG FIX: _type / schedule must be computed INSIDE the exists guard;
         # when exists=False, job is None and job.type.upper() raises AttributeError.
         if exists:
@@ -999,10 +1053,18 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         role_name = LeotestUserRoles(_role).name
 
         userid = request.userid
-        if _role == LeotestUserRoles.ADMIN.value or _userid == userid:
-            log.info("[get_jobs_by_userid] userid=%s" % (userid))
+        # Another user's jobs are visible only through a shared group, and then
+        # only the jobs stamped with that group.
+        group_filter = None
+        allowed = _role == LeotestUserRoles.ADMIN.value or self._same_user(_userid, userid)
+        if not allowed and userid:
+            group_filter = self._caller_group_id(_userid)
+            allowed = group_filter is not None
 
-            exists, jobs = self.db.get_jobs_by_userid(userid=userid)
+        if allowed:
+            log.info("[get_jobs_by_userid] userid=%s group_filter=%s" % (userid, group_filter))
+
+            exists, jobs = self.db.get_jobs_by_userid(userid=userid, group_id=group_filter)
             if exists:
                 job_list = []
                 for job in jobs:
@@ -1175,18 +1237,22 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         log.info("[delete_job_by_id] jobid=%s" % (jobid))
         # access control: only admin or owner of the job can delete the job 
 
-        allowed = False 
-        exists = True 
+        allowed = False
+        exists = True
         if _role == LeotestUserRoles.ADMIN.value:
-            allowed = True 
+            allowed = True
         else:
-            # get owner of job from db 
-            exists, job = self.db.get_job_by_id(jobid)
-            
+            # get owner and group of the job from db
+            access = self.db.get_job_access(jobid)
+            exists = access is not None
+
             if exists:
-                log.info("db_user_id=%s _userid=%s" % (job.userid, _userid))
-                if job.userid == _userid:
-                    allowed = True 
+                log.info("db_user_id=%s _userid=%s" % (access.get('userid'), _userid))
+                # The owner, or the supervisor of the group the job belongs to
+                # (e.g. to stop a job a student left running).
+                if self._can_cancel_job(_userid, _role, access.get('userid'),
+                                        access.get('group_id')):
+                    allowed = True
             else:
                 log.info("[delete_job_by_id] job with jobid=%s not found" % (jobid))
                 allowed = True 
@@ -1426,13 +1492,24 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         if request.HasField('limit'):
             limit = request.limit
         
+        # Users see their own runs and their group's. Before this, any token
+        # could read any user's runs by passing their userid.
+        _userid = context.creds_userid
+        _role = context.creds_role
+        visible_to = None
+        # A node's owner sees every run on it, as node management needs.
+        if not self._has_global_read(_userid, _role) and not (
+                nodeid and self._can_manage_node(_userid, _role, nodeid)):
+            visible_to = (_userid, self._caller_group_id(_userid))
+
         runs = []
         res = self.db.get_runs(runid=runid,
-                                jobid=jobid, 
-                                nodeid=nodeid, 
+                                jobid=jobid,
+                                nodeid=nodeid,
                                 userid=userid,
-                                time_range=time_range, 
-                                limit=limit)
+                                time_range=time_range,
+                                limit=limit,
+                                visible_to=visible_to)
         for run in res:
             runs.append({
                 'runid': run.runid, 
