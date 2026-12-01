@@ -464,12 +464,14 @@ class LeotestRun:
     """    
     # Optional diagnostics. ``None`` means "not reported", so an update that does
     # not carry them never erases values written earlier for the same run.
-    OPTIONAL_FIELDS = ('stage', 'reason_code', 'exit_code', 'trigger_verdict')
+    OPTIONAL_FIELDS = ('stage', 'reason_code', 'exit_code', 'trigger_verdict',
+                       'download_bytes', 'upload_bytes')
 
     def __init__(self, runid, jobid, nodeid, userid,
                         start_time, end_time, last_updated, blob_url,
                                 status, status_message,
-                        stage=None, reason_code=None, exit_code=None, trigger_verdict=None):
+                        stage=None, reason_code=None, exit_code=None, trigger_verdict=None,
+                        download_bytes=None, upload_bytes=None):
         self.runid = runid
         self.jobid = jobid
         self.nodeid = nodeid
@@ -484,6 +486,9 @@ class LeotestRun:
         self.reason_code = reason_code
         self.exit_code = exit_code
         self.trigger_verdict = trigger_verdict
+        # Measured traffic of the run's container; None when not measured.
+        self.download_bytes = download_bytes
+        self.upload_bytes = upload_bytes
 
     def set_status(self, status, status_message):
         self.status = status

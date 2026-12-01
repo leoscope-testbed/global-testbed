@@ -168,6 +168,10 @@ class LeotestExecutor:
             text += ": %s" % failure["message"]
         return je.truncate(text)
 
+    def _usage_fields(self):
+        """Measured traffic for the final run record. Executors that cannot measure it report none."""
+        return {}
+
     def _verdict_field(self):
         if self.trigger_verdict in (None, je.TRIGGER_NOT_CONFIGURED):
             return None
@@ -668,6 +672,7 @@ class LeotestExecutor:
             trigger_verdict=self._verdict_field(),
             **outcome,
             **self._failure_fields(),
+            **self._usage_fields(),
             **self.client_params)
         self.log.info("[executor][finish] DONE runid=%s jobid=%s", runid, jobid)
 
@@ -722,6 +727,17 @@ class LeotestExecutorDocker(LeotestExecutor):
             log=self.log,
             artifact_dir=self.params["workdir"],
             csv_path=os.path.join(self.params["workdir"], "bandwidth.csv"))
+
+    def _usage_fields(self):
+        try:
+            measured = self.bandwidth_guard.transferred()
+        except Exception:
+            self.log.exception("[executor][docker] could not read the measured traffic")
+            return {}
+        if measured is None:
+            return {}
+        download_bytes, upload_bytes = measured
+        return {"download_bytes": download_bytes, "upload_bytes": upload_bytes}
 
     def _deploy_job(self):
         """Pull image; remove any stale instance from a previous failed run."""

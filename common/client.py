@@ -451,7 +451,8 @@ class LeotestClient:
     def update_run(self, runid, jobid, nodeid, userid, start_time, 
                             status, status_message, 
                             last_updated=None, end_time=None, blob_url='',
-                            stage=None, reason_code=None, exit_code=None, trigger_verdict=None):
+                            stage=None, reason_code=None, exit_code=None, trigger_verdict=None,
+                            download_bytes=None, upload_bytes=None):
         
         if not last_updated:
             last_updated = str(time_now())
@@ -475,7 +476,8 @@ class LeotestClient:
                     'status_message': status_message
                 }
                 for key, value in (('stage', stage), ('reason_code', reason_code),
-                                   ('exit_code', exit_code), ('trigger_verdict', trigger_verdict)):
+                                   ('exit_code', exit_code), ('trigger_verdict', trigger_verdict),
+                                   ('download_bytes', download_bytes), ('upload_bytes', upload_bytes)):
                     if value is not None:
                         run[key] = value
                 message = pb2.message_update_run(run=run)

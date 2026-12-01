@@ -349,6 +349,17 @@ class BandwidthGuard:
                                  self.csv_path, exc)
 
     # ------------------------------------------------------------------
+    def transferred(self):
+        """``(download_bytes, upload_bytes)`` the container moved, or ``None`` if unmeasured.
+
+        Reported on the run record, where the website uses it to share a node's
+        running costs by what each research group actually used.
+        """
+        with self._lock:
+            if not self.network_measured or self.download_bytes is None or self.upload_bytes is None:
+                return None
+            return int(self.download_bytes), int(self.upload_bytes)
+
     def summary(self):
         """``(label, value)`` pairs for the run report. Readable without this module."""
         with self._lock:

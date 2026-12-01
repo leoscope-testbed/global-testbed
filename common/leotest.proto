@@ -443,6 +443,11 @@ message run_instance {
     optional string reason_code = 12;
     optional int32 exit_code = 13;
     optional string trigger_verdict = 14;
+    /* Bytes the experiment's container received and sent, as measured by the
+       node's bandwidth guard. Absent when the node could not measure them
+       (e.g. host networking) or runs software older than these fields. */
+    optional int64 download_bytes = 15;
+    optional int64 upload_bytes = 16;
 }
 
 message message_update_run {

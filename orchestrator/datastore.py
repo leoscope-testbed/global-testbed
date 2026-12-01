@@ -25,6 +25,14 @@ logging.basicConfig(
     format="%(asctime)s %(filename)s:%(lineno)s %(thread)d %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
+# Node service modes. The website owns the node_service collection and writes
+# these; see get_node_service_mode.
+NODE_MODE_ACTIVE = 'active'
+NODE_MODE_STANDBY = 'standby'
+NODE_MODE_ACTIVATING = 'activating'
+NODE_MODES = (NODE_MODE_ACTIVE, NODE_MODE_STANDBY, NODE_MODE_ACTIVATING)
+NODE_MODE_HISTORY_MAX = 500
+
 class LeotestDatastoreMongo:
     PENDING_REGISTRATION_STATES = {"pending_signup", "signup_link_sent"}
 
@@ -47,6 +55,11 @@ class LeotestDatastoreMongo:
         # owner's group, and to decide who may read or cancel them.
         self._group_members = self.db["group_members"]
         self._research_groups = self.db["research_groups"]
+        # Each node's service mode (active / standby / activating), also owned by
+        # the website. The orchestrator reads it to pause standby nodes, and makes
+        # exactly one change itself: a node that was being activated becomes
+        # active on its first heartbeat after activation was requested.
+        self._node_service = self.db["node_service"]
 
         self._jobs.create_index('expire_at', expireAfterSeconds=0)
         self._runs.create_index([('jobid', ASCENDING),
@@ -442,6 +455,72 @@ class LeotestDatastoreMongo:
                 {'group_id': group_id}, {'_id': 0, 'members_see_each_other': 1},
                 session=session)
         return bool((group or {}).get('members_see_each_other'))
+
+    # ------------------------------------------------------------------
+    # node service modes (read-only here, except activating -> active)
+    # ------------------------------------------------------------------
+    def get_node_service_mode(self, nodeid):
+        """``'active'``, ``'standby'`` or ``'activating'``.
+
+        A node with no service record has never been put on standby and is
+        active: that is every node from before service modes existed.
+        """
+        if not nodeid:
+            return NODE_MODE_ACTIVE
+        with self.client.start_session() as session:
+            doc = self._node_service.find_one({'nodeid': nodeid}, {'_id': 0, 'mode': 1},
+                                              session=session)
+        mode = (doc or {}).get('mode') or NODE_MODE_ACTIVE
+        return mode if mode in NODE_MODES else NODE_MODE_ACTIVE
+
+    def promote_activating_node(self, nodeid, heartbeat_at):
+        """The node joined after its activation was requested: mark it active.
+
+        Atomic, so of several heartbeats (or the website noticing the same
+        heartbeat) exactly one makes the change and records it. Returns True if
+        this call did. A heartbeat from before the request does not count.
+        """
+        with self.client.start_session() as session:
+            doc = self._node_service.find_one_and_update(
+                {'nodeid': nodeid, 'mode': NODE_MODE_ACTIVATING,
+                 'activation_requested_at': {'$lte': heartbeat_at}},
+                {'$set': {'mode': NODE_MODE_ACTIVE,
+                          'mode_source': 'auto',
+                          'mode_changed_at': heartbeat_at,
+                          'mode_changed_by': 'orchestrator',
+                          'activated_at': heartbeat_at,
+                          'activation_notice_pending': True,
+                          'updated_at': heartbeat_at},
+                 '$push': {'mode_history': {'$each': [{'mode': NODE_MODE_ACTIVE, 'at': heartbeat_at,
+                                                       'by': 'orchestrator', 'source': 'auto'}],
+                                            '$slice': -NODE_MODE_HISTORY_MAX}}},
+                session=session)
+        return doc is not None
+
+    def node_paused_at(self, nodeid, when, history=None):
+        """Whether ``nodeid`` was on standby (or still activating) at ``when``.
+
+        Read from the node's recorded mode changes, so the answer is right for
+        past times too. Unknown history means active.
+        """
+        if history is None:
+            history = self.get_node_mode_history(nodeid)
+        if when.tzinfo is not None:
+            when = when.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        mode = NODE_MODE_ACTIVE
+        for change in sorted(history, key=lambda c: c.get('at') or datetime.datetime.min):
+            at = change.get('at')
+            if at is None or at > when:
+                break
+            mode = change.get('mode') or NODE_MODE_ACTIVE
+        return mode != NODE_MODE_ACTIVE
+
+    def get_node_mode_history(self, nodeid):
+        """The node's recorded mode changes, oldest first (empty if it never had one)."""
+        with self.client.start_session() as session:
+            doc = self._node_service.find_one({'nodeid': nodeid}, {'_id': 0, 'mode_history': 1},
+                                              session=session)
+        return (doc or {}).get('mode_history') or []
 
     def get_job_access(self, jobid):
         """Who a job belongs to: ``{'userid', 'group_id', 'nodeid'}``, or ``None``."""

@@ -208,8 +208,13 @@ class JobReconciler:
                     occurrences[0] - timedelta(seconds=MATCH_SKEW_SECS),
                     occurrences[-1] + due + grace)
                 reported = self._reported_occurrences(occurrences, starts, due + grace)
+                paused_at = self._pause_lookup(state["nodeid"])
                 for occurrence in occurrences:
                     if occurrence in reported:
+                        continue
+                    if paused_at(occurrence):
+                        # The node was on standby: its jobs were paused on purpose, so
+                        # this occurrence was not missed and is not reported as such.
                         continue
                     self._record_missed(state, occurrence, now, node_last_active, due)
             state["cursor"] = upper
@@ -218,6 +223,19 @@ class JobReconciler:
         # A job that is gone and has been judged up to its horizon has nothing left to do.
         if not present and upper >= horizon:
             self.db.delete_reconcile_state(jobid)
+
+    def _pause_lookup(self, nodeid):
+        """``when -> bool``: was ``nodeid`` on standby then. Never, for a store that cannot tell."""
+        history_of = getattr(self.db, "get_node_mode_history", None)
+        paused = getattr(self.db, "node_paused_at", None)
+        if history_of is None or paused is None:
+            return lambda when: False
+        try:
+            history = history_of(nodeid)
+        except Exception:
+            log.exception("[reconciler] could not read the service mode history of node %s", nodeid)
+            return lambda when: False
+        return lambda when: paused(nodeid, when, history)
 
     def _warn_zone_unknown_once(self, nodeid):
         if nodeid not in self._zone_warned:

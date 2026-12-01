@@ -15,7 +15,8 @@ from datetime import datetime, timedelta
 from dateutil.parser import parse as datetimeParse
 from google.protobuf.json_format import MessageToDict
 
-from orchestrator.datastore import LeotestDatastoreMongo
+from orchestrator.datastore import LeotestDatastoreMongo, NODE_MODE_ACTIVE
+from common.utils import time_now
 
 import common.leotest_pb2_grpc as pb2_grpc
 import common.leotest_pb2 as pb2
@@ -172,6 +173,7 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
             self.db.mark_node(nodeid)
             if request.HasField('timezone') and je.is_valid_timezone(request.timezone):
                 self.db.set_node_timezone(nodeid, request.timezone)
+            self._promote_if_activating(nodeid)
             log.info("[heartbeat] OK nodeid=%s", nodeid)
             result = {'received': True}
         else:
@@ -179,6 +181,27 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
                         nodeid, _userid)
             result = {'received': False}
         return pb2.message_heartbeat_response(**result)
+
+    def _promote_if_activating(self, nodeid):
+        """A node that an admin is activating has joined: it is active from now on.
+
+        Never fails the heartbeat: the service mode is bookkeeping on top of it.
+        """
+        try:
+            if self.db.promote_activating_node(nodeid, time_now()):
+                log.info("[heartbeat] nodeid=%s joined after activation was requested: now ACTIVE",
+                         nodeid)
+        except Exception:
+            log.exception("[heartbeat] could not update the service mode of nodeid=%s", nodeid)
+
+    def _node_paused(self, nodeid):
+        """True while ``nodeid`` is on standby or still activating. Unknown means active."""
+        try:
+            return self.db.get_node_service_mode(nodeid) != NODE_MODE_ACTIVE
+        except Exception:
+            log.exception("[service-mode] could not read the mode of nodeid=%s; treating it as active",
+                          nodeid)
+            return False
 
     @CheckToken(pb2.message_update_global_config_response, 
                 grpc.StatusCode.UNAUTHENTICATED, 
@@ -746,6 +769,14 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
                     'message': 'node is inactive for scheduling by its owner'
                 })
 
+            if self._node_paused(nodeid):
+                return pb2.message_schedule_job_response(**{
+                    'state': 1,
+                    'message': ('node %s is on standby: its Starlink service is paused, so it '
+                                'cannot run experiments until LEOScope activates it. See Node '
+                                'availability to sponsor its activation.' % nodeid)
+                })
+
             if server:
                 server_doc = self._node_document_for_auth(server)
                 if not server_doc:
@@ -757,6 +788,11 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
                     return pb2.message_schedule_job_response(**{
                         'state': 1,
                         'message': 'server node is inactive for scheduling by its owner'
+                    })
+                if self._node_paused(server):
+                    return pb2.message_schedule_job_response(**{
+                        'state': 1,
+                        'message': 'server node %s is on standby and cannot run experiments' % server
                     })
 
             if overhead==True:
@@ -1153,6 +1189,13 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         nodeid = request.nodeid
         log.info("[get_jobs_by_nodeid] nodeid=%s" % (nodeid))
 
+        # A node on standby gets an empty list, so it unschedules its jobs; they
+        # come back on the first sync after it is active again. Only the node
+        # itself is told this: anyone else still sees what is scheduled there.
+        if context.creds_userid == nodeid and self._node_paused(nodeid):
+            log.info("[get_jobs_by_nodeid] nodeid=%s is on standby: its jobs are paused", nodeid)
+            return pb2.message_get_jobs_by_nodeid_response(exists=False)
+
         exists, jobs = self.db.get_jobs_by_nodeid(nodeid=nodeid)
         if exists:
             job_list = []
@@ -1340,6 +1383,9 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         reason_code = request.run.reason_code if request.run.HasField('reason_code') else None
         exit_code = request.run.exit_code if request.run.HasField('exit_code') else None
         trigger_verdict = request.run.trigger_verdict if request.run.HasField('trigger_verdict') else None
+        # Measured traffic; absent from nodes that could not measure it or predate the fields.
+        download_bytes = request.run.download_bytes if request.run.HasField('download_bytes') else None
+        upload_bytes = request.run.upload_bytes if request.run.HasField('upload_bytes') else None
 
         log.info("[update_run] runid=%s jobid=%s nodeid=%s userid=%s status=%s message=%r blob_url=%s",
                  runid, jobid, nodeid, userid, status, status_message,
@@ -1359,7 +1405,9 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
             stage=stage,
             reason_code=reason_code,
             exit_code=exit_code,
-            trigger_verdict=trigger_verdict)
+            trigger_verdict=trigger_verdict,
+            download_bytes=download_bytes,
+            upload_bytes=upload_bytes)
         state, message = self.db.update_run(run)
         self.db.mark_node(nodeid)
         result = {
@@ -1935,6 +1983,11 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
 
         log.info("[get_tasks] taskid=%s runid=%s jobid=%s nodeid=%s" 
                         % (taskid, runid, jobid, nodeid))
+
+        # A standby node starts no server-side tasks either.
+        if nodeid and getattr(context, 'creds_userid', None) == nodeid and self._node_paused(nodeid):
+            log.info("[get_tasks] nodeid=%s is on standby: its tasks are paused", nodeid)
+            return pb2.message_get_tasks_response(tasks=[])
 
 
         tasks = self.db.get_tasks(taskid=taskid, 
