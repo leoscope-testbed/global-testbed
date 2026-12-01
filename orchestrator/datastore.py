@@ -46,6 +46,7 @@ class LeotestDatastoreMongo:
         # The orchestrator only reads it: to stamp new jobs and runs with the
         # owner's group, and to decide who may read or cancel them.
         self._group_members = self.db["group_members"]
+        self._research_groups = self.db["research_groups"]
 
         self._jobs.create_index('expire_at', expireAfterSeconds=0)
         self._runs.create_index([('jobid', ASCENDING),
@@ -428,6 +429,19 @@ class LeotestDatastoreMongo:
         if not doc or not doc.get('group_id'):
             return None
         return doc
+
+    def members_see_each_other(self, group_id):
+        """Whether a group's supervisor lets its members see each other's records.
+
+        Off unless the supervisor turned it on; a missing group counts as off.
+        """
+        if not group_id:
+            return False
+        with self.client.start_session() as session:
+            group = self._research_groups.find_one(
+                {'group_id': group_id}, {'_id': 0, 'members_see_each_other': 1},
+                session=session)
+        return bool((group or {}).get('members_see_each_other'))
 
     def get_job_access(self, jobid):
         """Who a job belongs to: ``{'userid', 'group_id', 'nodeid'}``, or ``None``."""

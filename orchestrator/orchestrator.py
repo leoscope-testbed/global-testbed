@@ -638,13 +638,24 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
     def _has_global_read(self, userid, role):
         return role in self._GLOBAL_READ_ROLES or self._is_leoscope_node_admin(userid)
 
-    def _caller_group_id(self, userid):
+    def _readable_group_id(self, userid):
+        """The group whose records ``userid`` may read, or ``None``.
+
+        A supervisor always reads their group's records. A member reads their
+        colleagues' only once the supervisor has turned that on for the group.
+        """
         membership = self.db.get_group_membership(userid)
-        return membership['group_id'] if membership else None
+        if not membership:
+            return None
+        group_id = membership['group_id']
+        if membership.get('group_role') == 'supervisor' or self.db.members_see_each_other(group_id):
+            return group_id
+        return None
 
     def _can_read_record(self, userid, role, owner, group_id, nodeid=None):
-        """Who may read a job or a run: global readers, its owner, its group, and
-        whoever manages the node it runs on.
+        """Who may read a job or a run: global readers, its owner, its group's
+        supervisor (and its members, if the supervisor allows), and whoever
+        manages the node it runs on.
 
         ``group_id`` is the group stamped on the record when it was created, so a
         member who later leaves keeps access to nothing but their own records,
@@ -654,7 +665,7 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
             return True
         if self._same_user(owner, userid):
             return True
-        if group_id and group_id == self._caller_group_id(userid):
+        if group_id and group_id == self._readable_group_id(userid):
             return True
         return bool(nodeid) and self._can_manage_node(userid, role, nodeid)
 
@@ -1058,7 +1069,7 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         group_filter = None
         allowed = _role == LeotestUserRoles.ADMIN.value or self._same_user(_userid, userid)
         if not allowed and userid:
-            group_filter = self._caller_group_id(_userid)
+            group_filter = self._readable_group_id(_userid)
             allowed = group_filter is not None
 
         if allowed:
@@ -1500,7 +1511,7 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         # A node's owner sees every run on it, as node management needs.
         if not self._has_global_read(_userid, _role) and not (
                 nodeid and self._can_manage_node(_userid, _role, nodeid)):
-            visible_to = (_userid, self._caller_group_id(_userid))
+            visible_to = (_userid, self._readable_group_id(_userid))
 
         runs = []
         res = self.db.get_runs(runid=runid,
