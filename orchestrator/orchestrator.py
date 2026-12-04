@@ -31,6 +31,8 @@ from common import config as cfg
 from common import job_events as je
 from common import bandwidth_policy as bwp
 from orchestrator.reconciler import JobReconciler
+from orchestrator.access_observer import AccessObserver, held_job_ids
+from common import access_policy as ap
 
 logging.basicConfig(
     level=logging.INFO,
@@ -235,6 +237,71 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
             return ('node %s is on standby: its Starlink service is paused, so it '
                     'cannot run experiments until LEOScope activates it. See Node '
                     'availability to sponsor its activation.' % nodeid)
+        return None
+
+    def _is_admin_caller(self, userid, role):
+        return role == LeotestUserRoles.ADMIN.value or self._is_leoscope_node_admin(userid)
+
+    def _access_refusal(self, userid, role, nodeid, job_type, schedule, start_date, end_date, length_secs):
+        """Why the monthly access plan refuses this experiment, or ``None``.
+
+        Two rules, each switched on by the admins on the website:
+
+        * access: in a month that was announced, the user's group must host a
+          node, have subscribed, or be exempt. A node's owner may always use
+          their own node;
+        * fair share: on a fully booked day, a group may not schedule more than
+          an equal share of the node's day (checked for the next few days; the
+          access observer looks after the days after).
+
+        Admins are never refused. A rule that cannot be checked because of a
+        database error lets the experiment through and is logged: the observer
+        pauses it on its next pass if it should not run.
+        """
+        try:
+            settings = self.db.get_access_settings()
+            if not (settings['access_required'] or settings['fair_share_enabled']):
+                return None
+            if self._is_admin_caller(userid, role) or \
+                    str(userid or '').strip().lower() in self.db.admin_userids():
+                return None
+            membership = self.db.get_group_membership(userid) or {}
+            group_id = membership.get('group_id')
+            now = time_now()
+            try:
+                first = max(now, je.parse_utc(start_date))
+            except (TypeError, ValueError, OverflowError):
+                first = now
+            cycle = ap.cycle_of(first)
+            exempt, contributors, subscribed = self.db.access_groups(cycle)
+            if group_id in exempt:
+                return None
+
+            node_doc = self._node_document_for_auth(nodeid) or {}
+            if settings['access_required'] and not self._same_user(node_doc.get('owner'), userid):
+                status = ap.access_status(group_id, required=True, offered=self.db.access_month_offered(cycle),
+                                          exempt=exempt, contributors=contributors, subscribed=subscribed)
+                if not ap.may_use(status):
+                    return ap.no_access_message(cycle, group_id)
+
+            if settings['fair_share_enabled']:
+                profile = self.db.get_node_profile(nodeid) or {}
+                zone = profile.get('timezone') or 'UTC'
+                admins = self.db.admin_userids()
+                new_spec = ap.job_spec({'id': 'new', 'nodeid': nodeid, 'userid': userid, 'group_id': group_id,
+                                        'type': job_type, 'schedule': schedule, 'start_date': start_date,
+                                        'end_date': end_date, 'length_secs': length_secs})
+                others = [ap.job_spec(doc, exempt=(str(doc.get('userid') or '').strip().lower() in admins
+                                                   or doc.get('group_id') in exempt))
+                          for doc in self.db.list_jobs_for_access() if doc.get('nodeid') == nodeid]
+                today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+                days = [ap.day_of(today + timedelta(days=i)) for i in range(ap.FAIR_SHARE_HORIZON_DAYS)]
+                held = {(hold['jobid'], hold['day']) for hold in
+                        self.db.active_holds([spec['jobid'] for spec in others], from_day=days[0])}
+                return ap.schedule_refusal(new_spec, others, days, now, zone=zone, held=held)
+        except Exception:
+            log.exception("[schedule_job] could not check the access plan for userid=%s nodeid=%s; "
+                          "letting the experiment through", userid, nodeid)
         return None
 
     @CheckToken(pb2.message_update_global_config_response, 
@@ -808,6 +875,9 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
             refusal = self._scheduling_refusal(userid, role, nodeid)
             if refusal is None and server:
                 refusal = self._scheduling_refusal(userid, role, server, what="server")
+            if refusal is None:
+                refusal = self._access_refusal(userid, role, nodeid, type_name.lower(), schedule,
+                                               start_date, end_date, length_secs)
             if refusal is not None:
                 log.info("[schedule_job] REFUSED userid=%s jobid=%s nodeid=%s server=%s: %s",
                          userid, id, nodeid, server, refusal)
@@ -1196,6 +1266,24 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         
         return pb2.message_get_jobs_by_userid_response(**result)
 
+    @staticmethod
+    def _job_spec_of(job):
+        return ap.job_spec({'id': job.jobid, 'nodeid': job.nodeid, 'userid': job.userid, 'type': job.type,
+                            'schedule': job.get_cron_string() if job.type.lower() == 'cron' else '',
+                            'start_date': job.start_date, 'end_date': job.end_date,
+                            'length_secs': job.length_secs})
+
+    def _held_for_node(self, nodeid, jobs):
+        """Ids of ``jobs`` the node must not run now. Nothing, if it cannot be worked out."""
+        try:
+            zone = (self.db.get_node_profile(nodeid) or {}).get('timezone') or 'UTC'
+            return held_job_ids(self.db, [self._job_spec_of(job) for job in jobs], nodeid,
+                                time_now(), zone)
+        except Exception:
+            log.exception("[get_jobs_by_nodeid] could not read paused jobs for nodeid=%s; "
+                          "handing the node its full list", nodeid)
+            return set()
+
     @CheckToken(pb2.message_get_jobs_by_nodeid_response, 
                 grpc.StatusCode.UNAUTHENTICATED, 
                 "Invalid token")
@@ -1224,6 +1312,15 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
             return pb2.message_get_jobs_by_nodeid_response(exists=False)
 
         exists, jobs = self.db.get_jobs_by_nodeid(nodeid=nodeid)
+        # Experiments paused by the access plan are left out of the node's own
+        # list while their next run falls on a paused day (see access_observer).
+        if exists and context.creds_userid == nodeid:
+            held = self._held_for_node(nodeid, jobs)
+            if held:
+                log.info("[get_jobs_by_nodeid] nodeid=%s: %d job(s) paused by the access plan: %s",
+                         nodeid, len(held), sorted(held))
+                jobs = [job for job in jobs if job.jobid not in held]
+                exists = bool(jobs)
         if exists:
             job_list = []
             for job in jobs:
@@ -2286,6 +2383,8 @@ class LeotestOrchestrator:
         """
         if cfg.RECONCILER_ENABLED:
             JobReconciler(self.grpc_service_instance.db).start()
+        if cfg.ACCESS_OBSERVER_ENABLED:
+            AccessObserver(self.grpc_service_instance.db).start()
 
     def start_grpc_service(self):
         """Bootstrap the gRPC TLS service of the orchestrator."""

@@ -19,6 +19,7 @@ from common.job import LeotestJob, LeotestTask, LeotestJobCron, LeotestJobAtq,\
 from common.user import LeotestUser, LeotestUserRoles
 from common.node import LeotestNode
 from common.utils import time_now
+from common import access_policy as ap
 
 logging.basicConfig(
     level=logging.INFO, 
@@ -60,6 +61,14 @@ class LeotestDatastoreMongo:
         # exactly one change itself: a node that was being activated becomes
         # active on its first heartbeat after activation was requested.
         self._node_service = self.db["node_service"]
+        # The monthly access plan (see common.access_policy). The website owns
+        # the settings, months and seats; the orchestrator reads them to decide
+        # who may schedule, and owns job_holds: the experiments its observer
+        # pauses for a day.
+        self._access_settings = self.db[ap.SETTINGS_COLLECTION]
+        self._access_cycles = self.db[ap.CYCLES_COLLECTION]
+        self._access_seats = self.db[ap.SEATS_COLLECTION]
+        self._job_holds = self.db[ap.HOLDS_COLLECTION]
 
         self._jobs.create_index('expire_at', expireAfterSeconds=0)
         self._runs.create_index([('jobid', ASCENDING),
@@ -84,6 +93,11 @@ class LeotestDatastoreMongo:
                                            name='reconcile_state_jobid_index')
         self._jobs.create_index('group_id', sparse=True, name='job_group_index')
         self._runs.create_index('group_id', sparse=True, name='run_group_index')
+        self._job_holds.create_index('hold_id', unique=True, name='job_hold_id_unique')
+        self._job_holds.create_index([('day', ASCENDING), ('released_at', ASCENDING)],
+                                     name='job_hold_day_index')
+        self._job_holds.create_index([('jobid', ASCENDING), ('day', ASCENDING)],
+                                     name='job_hold_job_index')
         self._users.create_index('id', name='user_id_index')
         self._users.create_index('signup_token_hash', sparse=True,
                                 name='signup_token_hash_index')
@@ -534,6 +548,171 @@ class LeotestDatastoreMongo:
             doc = self._node_service.find_one({'nodeid': nodeid}, {'_id': 0, 'mode_history': 1},
                                               session=session)
         return (doc or {}).get('mode_history') or []
+
+    # ------------------------------------------------------------------
+    # the monthly access plan (read-only here, except job_holds)
+    # ------------------------------------------------------------------
+    def get_access_settings(self):
+        """The switches the orchestrator acts on. Everything is off until an admin turns it on."""
+        with self.client.start_session() as session:
+            doc = self._access_settings.find_one({'_id': ap.SETTINGS_ID}, session=session) or {}
+        budget = doc.get('default_daily_data_budget_bytes')
+        return {
+            'access_required': bool(doc.get('access_required')),
+            'fair_share_enabled': bool(doc.get('fair_share_enabled')),
+            'default_daily_data_budget_bytes': budget if isinstance(budget, int) and budget > 0 else None,
+        }
+
+    def access_month_offered(self, cycle):
+        """Whether ``cycle`` was announced. Only an announced month can require anything."""
+        with self.client.start_session() as session:
+            return self._access_cycles.find_one({'cycle': cycle}, {'_id': 1}, session=session) is not None
+
+    def access_groups(self, cycle):
+        """``(exempt, contributors, subscribed)``: the group ids with each kind of access to ``cycle``.
+
+        A contributor hosts a node that still exists, funded ``hosted`` or
+        ``volunteer``, and is credited to them.
+        """
+        with self.client.start_session() as session:
+            exempt = {doc['group_id'] for doc in self._research_groups.find(
+                {'access_exempt': True}, {'_id': 0, 'group_id': 1}, session=session) if doc.get('group_id')}
+            existing = {doc['nodeid'] for doc in self._nodes.find({}, {'_id': 0, 'nodeid': 1}, session=session)
+                        if doc.get('nodeid')}
+            contributors = {doc['contributor_group_id'] for doc in self._node_service.find(
+                {'funding': {'$in': list(ap.CONTRIBUTOR_FUNDINGS)}},
+                {'_id': 0, 'nodeid': 1, 'contributor_group_id': 1}, session=session)
+                if doc.get('contributor_group_id') and doc.get('nodeid') in existing}
+            subscribed = {doc['group_id'] for doc in self._access_seats.find(
+                {'cycle': cycle, 'status': ap.SEAT_ACTIVE}, {'_id': 0, 'group_id': 1}, session=session)
+                if doc.get('group_id')}
+        return exempt, contributors, subscribed
+
+    def admin_userids(self):
+        """Lower-cased ids of every admin account."""
+        with self.client.start_session() as session:
+            return {str(doc['id']).strip().lower() for doc in self._users.find(
+                {'role': LeotestUserRoles.ADMIN.value}, {'_id': 0, 'id': 1}, session=session) if doc.get('id')}
+
+    def list_jobs_for_access(self):
+        """Raw cron and atq job documents, with what the fair share needs."""
+        with self.client.start_session() as session:
+            return list(self._jobs.find(
+                {'type': {'$in': ['cron', 'atq']}},
+                {'_id': 0, 'id': 1, 'type': 1, 'schedule': 1, 'start_date': 1, 'end_date': 1,
+                 'nodeid': 1, 'userid': 1, 'group_id': 1, 'length_secs': 1, 'created_at': 1},
+                session=session))
+
+    def node_access_profiles(self):
+        """``{nodeid: {'owner', 'timezone', 'mode', 'daily_data_budget_bytes'}}`` for every node."""
+        with self.client.start_session() as session:
+            service = {doc['nodeid']: doc for doc in self._node_service.find(
+                {}, {'_id': 0, 'nodeid': 1, 'mode': 1, 'daily_data_budget_bytes': 1}, session=session)
+                if doc.get('nodeid')}
+            profiles = {}
+            for node in self._nodes.find({}, {'_id': 0, 'nodeid': 1, 'owner': 1, 'timezone': 1},
+                                         session=session):
+                if not node.get('nodeid'):
+                    continue
+                record = service.get(node['nodeid']) or {}
+                mode = record.get('mode') or NODE_MODE_ACTIVE
+                budget = record.get('daily_data_budget_bytes')
+                profiles[node['nodeid']] = {
+                    'owner': node.get('owner'),
+                    'timezone': node.get('timezone') or 'UTC',
+                    'mode': mode if mode in NODE_MODES else NODE_MODE_ACTIVE,
+                    'daily_data_budget_bytes': budget if isinstance(budget, int) and budget > 0 else None,
+                }
+        return profiles
+
+    def group_usage_bytes(self, nodeid, start, end):
+        """``{group key: bytes}`` moved on ``nodeid`` by runs that started in ``[start, end)``."""
+        usage = {}
+        with self.client.start_session() as session:
+            for run in self._runs.find({'nodeid': nodeid, 'start_time': {'$gte': start, '$lt': end}},
+                                       {'_id': 0, 'group_id': 1, 'userid': 1, 'download_bytes': 1,
+                                        'upload_bytes': 1}, session=session):
+                moved = 0
+                for field in ('download_bytes', 'upload_bytes'):
+                    value = run.get(field)
+                    if isinstance(value, int) and value > 0:
+                        moved += value
+                if moved:
+                    key = ap.group_key(run.get('group_id'), run.get('userid'))
+                    usage[key] = usage.get(key, 0) + moved
+        return usage
+
+    def active_holds(self, jobids=None, from_day=None):
+        """Pauses in force, optionally only for ``jobids`` and days from ``from_day`` on."""
+        query = {'released_at': None}
+        if jobids is not None:
+            query['jobid'] = {'$in': list(jobids)}
+        if from_day:
+            query['day'] = {'$gte': from_day}
+        with self.client.start_session() as session:
+            return list(self._job_holds.find(query, {'_id': 0}, session=session))
+
+    def holds_on_day(self, day):
+        """``{jobid: hold}`` for every pause recorded for ``day``, lifted ones included."""
+        with self.client.start_session() as session:
+            return {doc['jobid']: doc for doc in self._job_holds.find({'day': day}, {'_id': 0}, session=session)}
+
+    def put_hold(self, existing, jobid, day, reason, detail, spec, now):
+        """Pause ``jobid`` on ``day``, or update why it is paused. ``existing`` is its record, if any.
+
+        Each pause and lift is kept in ``periods``, so the reconciler can tell
+        afterwards which occurrences did not run because of it. Whoever is
+        told about pauses (the website) is told again only when the reason
+        changes.
+        """
+        hold_id = '%s|%s' % (jobid, day)
+        with self.client.start_session() as session:
+            if existing is None:
+                try:
+                    self._job_holds.insert_one({
+                        'hold_id': hold_id, 'jobid': jobid, 'day': day, 'nodeid': spec.get('nodeid'),
+                        'key': spec.get('key'), 'group_id': spec.get('group_id'),
+                        'userid': spec.get('userid'), 'reason': reason, 'detail': detail,
+                        'created_at': now, 'updated_at': now, 'released_at': None,
+                        'periods': [{'from': now, 'to': None}], 'notified': False,
+                    }, session=session)
+                except DuplicateKeyError:
+                    log.warning("[access] hold %s was created concurrently", hold_id)
+                return
+            update = {'reason': reason, 'detail': detail, 'updated_at': now}
+            if reason != existing.get('reason'):
+                update['notified'] = False
+            if existing.get('released_at') is not None:
+                update['released_at'] = None
+                update['periods'] = list(existing.get('periods') or []) + [{'from': now, 'to': None}]
+            elif reason == existing.get('reason') and detail == existing.get('detail'):
+                return
+            self._job_holds.update_one({'hold_id': hold_id}, {'$set': update}, session=session)
+
+    def release_hold(self, existing, now):
+        """Lift a pause: the job runs again from the node's next sync."""
+        periods = [dict(period) for period in existing.get('periods') or []]
+        for period in periods:
+            if period.get('to') is None:
+                period['to'] = now
+        with self.client.start_session() as session:
+            self._job_holds.update_one({'hold_id': existing['hold_id'], 'released_at': None},
+                                       {'$set': {'released_at': now, 'updated_at': now, 'periods': periods}},
+                                       session=session)
+
+    def close_past_holds(self, today, now):
+        """End the pauses of days before ``today``: each ends at its day's midnight."""
+        for doc in self.active_holds():
+            if doc.get('day', today) >= today:
+                continue
+            end = ap.day_start(doc['day']) + datetime.timedelta(days=1)
+            self.release_hold(doc, min(now, end))
+
+    def hold_periods(self, jobid):
+        """``{day: periods}`` of every pause ``jobid`` had."""
+        with self.client.start_session() as session:
+            return {doc['day']: doc.get('periods') or [] for doc in self._job_holds.find(
+                {'jobid': jobid}, {'_id': 0, 'day': 1, 'periods': 1}, session=session)}
 
     def get_job_access(self, jobid):
         """Who a job belongs to: ``{'userid', 'group_id', 'nodeid'}``, or ``None``."""

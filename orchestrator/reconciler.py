@@ -34,6 +34,7 @@ import logging
 import threading
 from datetime import datetime, timedelta
 
+from common import access_policy as ap
 from common import config as cfg
 from common import job_events as je
 
@@ -209,12 +210,14 @@ class JobReconciler:
                     occurrences[-1] + due + grace)
                 reported = self._reported_occurrences(occurrences, starts, due + grace)
                 paused_at = self._pause_lookup(state["nodeid"])
+                held_at = self._hold_lookup(jobid)
                 for occurrence in occurrences:
                     if occurrence in reported:
                         continue
-                    if paused_at(occurrence):
-                        # The node was on standby: its jobs were paused on purpose, so
-                        # this occurrence was not missed and is not reported as such.
+                    if paused_at(occurrence) or held_at(occurrence):
+                        # The node was on standby, or the access plan paused this
+                        # experiment that day: it did not run on purpose, so this
+                        # occurrence was not missed and is not reported as such.
                         continue
                     self._record_missed(state, occurrence, now, node_last_active, due)
             state["cursor"] = upper
@@ -236,6 +239,20 @@ class JobReconciler:
             log.exception("[reconciler] could not read the service mode history of node %s", nodeid)
             return lambda when: False
         return lambda when: paused(nodeid, when, history)
+
+    def _hold_lookup(self, jobid):
+        """``when -> bool``: was ``jobid`` paused by the access plan then. Never, for a store that cannot tell."""
+        periods_of = getattr(self.db, "hold_periods", None)
+        if periods_of is None:
+            return lambda when: False
+        try:
+            periods = periods_of(jobid)
+        except Exception:
+            log.exception("[reconciler] could not read the pauses of job %s", jobid)
+            return lambda when: False
+        if not periods:
+            return lambda when: False
+        return lambda when: ap.hold_covers(periods.get(ap.day_of(when)), when)
 
     def _warn_zone_unknown_once(self, nodeid):
         if nodeid not in self._zone_warned:
