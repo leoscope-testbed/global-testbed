@@ -51,6 +51,23 @@ def _container_is_running(docker_client, container_name: str) -> bool:
         return False
 
 
+def node_state_from_record(node: dict, nodeid: str):
+    """What a fresh read of the node record means for a running measurement.
+
+    ``node`` is one entry of ``get_nodes`` as ``MessageToDict`` returns it.
+    Returns ``{"policy": ...}`` and, when the node is no longer active, a
+    ``"stop"`` verdict for the bandwidth guard. An orchestrator that does not
+    send ``serviceMode`` (older code) reads as active.
+    """
+    state = {"policy": node.get("bandwidthLimitsJson") or "[]"}
+    mode = (node.get("serviceMode") or "").strip().lower()
+    if mode and mode != "active":
+        state["stop"] = (je.REASON_NODE_ON_STANDBY,
+                         "node %s was put on %s, which pauses its Starlink service and "
+                         "every experiment on it" % (nodeid, mode))
+    return state
+
+
 def check_task_status(taskid: str, client: LeotestClient) -> str:
     """Poll the orchestrator for a task's status string (e.g. 'TASK_COMPLETE')."""
     res = MessageToDict(client.get_tasks(taskid=taskid))
@@ -196,6 +213,10 @@ class LeotestExecutor:
         It says who stopped it and why, because the experiment itself is fine
         and the next thing that person would otherwise do is debug their image.
         """
+        if self.limit_breach[0] == je.REASON_NODE_ON_STANDBY:
+            return je.truncate(
+                "Stopped because %s. The results collected up to the stop were uploaded."
+                % self.limit_breach[1])
         return je.truncate(
             "Stopped by node %s at its owner's bandwidth policy: %s. The results "
             "collected up to the stop were uploaded."
@@ -720,13 +741,30 @@ class LeotestExecutorDocker(LeotestExecutor):
         # The node owner's bandwidth and data-volume policy, sampled once a
         # second while the container runs. Built here and started once the
         # container is actually up, so the first sample is a real baseline.
+        # The node record is read again every few seconds while the run goes,
+        # so a policy tightened or a standby set mid-run is acted on; and every
+        # experiment container on the node is summed against the rate caps.
+        stats_reader = DockerStatsReader(self.docker_client, self.container_name, self.log)
         self.bandwidth_guard = BandwidthGuard(
             policy=self.params.get("bandwidth_policy"),
-            stats_reader=DockerStatsReader(self.docker_client, self.container_name, self.log),
+            stats_reader=stats_reader,
             stop_container=self._stop_container_for_limit,
             log=self.log,
             artifact_dir=self.params["workdir"],
-            csv_path=os.path.join(self.params["workdir"], "bandwidth.csv"))
+            csv_path=os.path.join(self.params["workdir"], "bandwidth.csv"),
+            refresh=self._refresh_node_state,
+            node_reader=stats_reader.read_node,
+            own_name=self.container_name)
+
+    def _refresh_node_state(self):
+        """The node's current policy and service mode, for the bandwidth guard."""
+        nodeid = self.params["nodeid"]
+        res = MessageToDict(self.params["client"].get_nodes(nodeid=nodeid),
+                            including_default_value_fields=True)
+        nodes = res.get("nodes") or []
+        if not nodes:
+            raise LookupError("node %s is not in the node registry" % nodeid)
+        return node_state_from_record(nodes[0], nodeid)
 
     def _usage_fields(self):
         try:
@@ -1111,7 +1149,12 @@ class LeotestExecutorDocker(LeotestExecutor):
             return [("Container output", "(could not be read from Docker: %s)" % exc)]
         sections = [("Container output (last 2000 lines)",
                      logs.decode("utf-8", errors="replace") if logs else "(empty)")]
-        if self.limit_breach is not None:
+        if self.limit_breach is not None and self.limit_breach[0] == je.REASON_NODE_ON_STANDBY:
+            sections.insert(0, ("Why this measurement was stopped", (
+                "The measurement was stopped because %s. The data collected up to the stop "
+                "was uploaded; nothing is wrong with the experiment itself. It runs again "
+                "once the node is active." % self.limit_breach[1])))
+        elif self.limit_breach is not None:
             sections.insert(0, ("Why this measurement was stopped", (
                 "Node %s stopped the measurement to stay inside the limits its owner set "
                 "for this node.\n\n%s\n\nThe per-second trace the decision was made from is "
@@ -1689,6 +1732,13 @@ def main():
         if nodes:
             bandwidth_policy = nodes[0].get("bandwidthLimitsJson") or "[]"
             policy = normalise_bandwidth_policy(bandwidth_policy)
+            standby = node_state_from_record(nodes[0], nodeid).get("stop")
+            if standby is not None and not terminate["flag"]:
+                # The scheduler is handed no jobs on standby, so this is only the
+                # race between a standby being set and a run already dispatched.
+                log_run.warning("[executor] %s; not starting the run", standby[1])
+                terminate.update(flag=True, status=je.STATUS_SKIPPED,
+                                 reason="Not started: %s." % standby[1])
             log_run.info("[executor] node bandwidth policy: enforcement=%s windows=%d caps=%s",
                          policy["enforcement"]["enabled"], len(policy["windows"]),
                          {k: v for k, v in policy["run_caps"].items() if v})

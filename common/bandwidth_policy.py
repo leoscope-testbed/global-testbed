@@ -684,6 +684,11 @@ def evaluate(limits, sample, state):
                 "per-run limit of %s" % (format_bytes(artifact), format_bytes(artifact_cap)))
 
     grace = limits.get("breach_grace_secs", DEFAULT_BREACH_GRACE_SECS)
+    return _rate_verdict(limits, sample, state, interval, grace)
+
+
+def _rate_verdict(limits, sample, state, interval, grace, subject=""):
+    """The sustained-rate half of :func:`evaluate`, shared with :func:`evaluate_node`."""
     for rate_key, cap_key, state_key, label in (
             ("download_bps", "download_bps", "over_download_secs", "download"),
             ("upload_bps", "upload_bps", "over_upload_secs", "upload")):
@@ -696,9 +701,61 @@ def evaluate(limits, sample, state):
             state[state_key] += interval
             if state[state_key] > grace:
                 return (REASON_BANDWIDTH_RATE_EXCEEDED,
-                        "%s stayed above this node's limit of %s for %gs (reached %s)"
-                        % (label, format_rate(cap), state[state_key], format_rate(rate)))
+                        "%s%s stayed above this node's limit of %s for %gs (reached %s)"
+                        % (subject, label, format_rate(cap), state[state_key], format_rate(rate)))
         else:
             state[state_key] = 0.0
 
     return None
+
+
+def has_rate_limit(limits):
+    """True when ``limits`` (from :func:`effective_limits`) caps a rate right now."""
+    return bool(limits.get("enforced")) and bool(limits.get("download_bps") or limits.get("upload_bps"))
+
+
+def evaluate_node(limits, sample, state, rank):
+    """The node-wide rate check: every LEOScope run on the node, added together.
+
+    A rate cap is the owner's ceiling for their *link*, not for each container.
+    Two runs at 40 Mbps under a 50 Mbps cap each pass :func:`evaluate` on
+    their own and still put 80 Mbps through the dish, so every run's guard also
+    checks the sum.
+
+    Exactly one run has to give way, and the guards of the runs on a node do
+    not talk to each other, so who yields is decided by a rule each of them can
+    apply alone: the run that started most recently is the one that pushed the
+    node over, and it stops after the usual grace. ``rank`` is this run's
+    position among the node's running experiments, newest first (0 = newest).
+    A run with rank ``k`` waits ``(k + 1)`` graces, so if the newest one cannot
+    stop (older node software, host networking) the next one does, rather than
+    the node staying over its owner's limit indefinitely.
+
+    :param sample: ``{"download_bps", "upload_bps", "interval_secs"}`` summed
+        over the node's experiment containers; ``None`` rates never breach.
+    :return: ``(reason_code, message)`` for this run to stop, or ``None``.
+    """
+    if not limits.get("enforced"):
+        return None
+    grace = limits.get("breach_grace_secs", DEFAULT_BREACH_GRACE_SECS)
+    patience = grace * (max(0, int(rank)) + 1)
+    verdict = _rate_verdict(limits, sample, state, sample.get("interval_secs") or 0.0, patience,
+                            subject="the node's combined LEOScope ")
+    if verdict is None:
+        return None
+    reason, message = verdict
+    return (reason, "%s; several measurements were running on it at once and this one "
+                    "started %s, so it stopped to bring the node back under its owner's limit"
+                    % (message, "last" if rank == 0 else "after the others that were still running"))
+
+
+def newest_first_rank(own, started):
+    """Position of ``own`` among running containers, newest first.
+
+    :param started: ``{name: started_at}`` with ISO-8601 start times (Docker's
+        ``State.StartedAt``). Ties are broken by name so every guard on the node
+        reaches the same order. ``own`` missing from ``started`` ranks newest.
+    """
+    order = sorted(started.items(), key=lambda item: (str(item[1] or ""), item[0]), reverse=True)
+    names = [name for name, _ in order]
+    return names.index(own) if own in names else 0

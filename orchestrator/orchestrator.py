@@ -203,6 +203,40 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
                           nodeid)
             return False
 
+    @staticmethod
+    def _is_private_node(node_doc):
+        """A node listed only to admins: its provider says "private".
+
+        The website leaves these out of everyone else's node list, so this is
+        the same rule, applied where an API caller cannot step around it.
+        """
+        return "private" in str((node_doc or {}).get('provider') or '').lower()
+
+    def _scheduling_refusal(self, userid, role, nodeid, what="node"):
+        """Why ``userid`` may not schedule on ``nodeid`` right now, or ``None``.
+
+        The website greys these nodes out, but anyone with a token can call the
+        orchestrator directly, so every rule the scheduling page applies is
+        applied here as well: the node exists, its owner has not paused it, it
+        is not on standby, and a private node is only for its owner and admins.
+        """
+        node_doc = self._node_document_for_auth(nodeid)
+        if not node_doc:
+            return '%s with given id does not exist' % ('server node' if what == "server" else 'node')
+        if self._is_private_node(node_doc) and not self._can_manage_node(userid, role, nodeid):
+            return ('%s %s is private: only its owner and LEOScope admins can schedule on it'
+                    % (what, nodeid))
+        if not node_doc.get('scheduling_enabled', True):
+            return ('server node is inactive for scheduling by its owner' if what == "server"
+                    else 'node is inactive for scheduling by its owner')
+        if self._node_paused(nodeid):
+            if what == "server":
+                return 'server node %s is on standby and cannot run experiments' % nodeid
+            return ('node %s is on standby: its Starlink service is paused, so it '
+                    'cannot run experiments until LEOScope activates it. See Node '
+                    'availability to sponsor its activation.' % nodeid)
+        return None
+
     @CheckToken(pb2.message_update_global_config_response, 
                 grpc.StatusCode.UNAUTHENTICATED, 
                 "Invalid token")
@@ -704,6 +738,21 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         return bool(membership) and membership.get('group_id') == group_id \
             and membership.get('group_role') == 'supervisor'
 
+    def _can_reschedule_job(self, userid, role, job):
+        """Who may move a job: whoever may cancel it, and the node it runs on.
+
+        The node is the usual caller -- it moves its own jobs out of the way
+        when scavenger mode evicts them -- so a node may move the jobs on
+        itself and no others.
+        """
+        if self._is_leoscope_node_admin(userid):
+            return True
+        if role in (LeotestUserRoles.NODE.value, LeotestUserRoles.NODE_PRIV.value):
+            return self._same_user(job.nodeid, userid)
+        access = self.db.get_job_access(job.jobid) or {}
+        return self._can_cancel_job(userid, role, access.get('userid') or job.userid,
+                                    access.get('group_id'))
+
     @CheckToken(pb2.message_schedule_job_response, 
                 grpc.StatusCode.UNAUTHENTICATED, 
                 "Invalid token")
@@ -756,44 +805,16 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
 
         # print(id, nodeid, type_name, params, schedule) 
         if type_name.lower() == "cron" or type_name.lower() == "atq":
-            node_doc = self._node_document_for_auth(nodeid)
-            if not node_doc:
+            refusal = self._scheduling_refusal(userid, role, nodeid)
+            if refusal is None and server:
+                refusal = self._scheduling_refusal(userid, role, server, what="server")
+            if refusal is not None:
+                log.info("[schedule_job] REFUSED userid=%s jobid=%s nodeid=%s server=%s: %s",
+                         userid, id, nodeid, server, refusal)
                 return pb2.message_schedule_job_response(**{
                     'state': 1,
-                    'message': 'node with given id does not exist'
+                    'message': refusal
                 })
-
-            if not node_doc.get('scheduling_enabled', True):
-                return pb2.message_schedule_job_response(**{
-                    'state': 1,
-                    'message': 'node is inactive for scheduling by its owner'
-                })
-
-            if self._node_paused(nodeid):
-                return pb2.message_schedule_job_response(**{
-                    'state': 1,
-                    'message': ('node %s is on standby: its Starlink service is paused, so it '
-                                'cannot run experiments until LEOScope activates it. See Node '
-                                'availability to sponsor its activation.' % nodeid)
-                })
-
-            if server:
-                server_doc = self._node_document_for_auth(server)
-                if not server_doc:
-                    return pb2.message_schedule_job_response(**{
-                        'state': 1,
-                        'message': 'server node with given id does not exist'
-                    })
-                if not server_doc.get('scheduling_enabled', True):
-                    return pb2.message_schedule_job_response(**{
-                        'state': 1,
-                        'message': 'server node is inactive for scheduling by its owner'
-                    })
-                if self._node_paused(server):
-                    return pb2.message_schedule_job_response(**{
-                        'state': 1,
-                        'message': 'server node %s is on standby and cannot run experiments' % server
-                    })
 
             if overhead==True:
                 jobs = []
@@ -943,6 +964,12 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         end_time = datetimeParse(request.endtime)
         log.info("[reschedule_job_nearest] jobid=%s" % (jobid))
         exists, job = self.db.get_job_by_id(jobid)
+
+        if exists and not self._can_reschedule_job(context.creds_userid, context.creds_role, job):
+            log.warning("[reschedule_job_nearest] REFUSED userid=%s may not move jobid=%s",
+                        context.creds_userid, jobid)
+            return pb2.message_reschedule_job_response(
+                rescheduled=False, message="not allowed to reschedule this job")
 
         if exists:
             nodeid = job.nodeid
@@ -1727,6 +1754,14 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
 
         nodes = self.db.get_nodes(nodeid, location, name, provider, active,
                                   activeThres, owner)
+        # The service mode lives in the website's node_service collection, not on
+        # the node document; a node's executor reads it here while a run goes.
+        try:
+            modes = self.db.get_node_service_modes([node.get('nodeid') for node in nodes])
+            for node in nodes:
+                node['service_mode'] = modes.get(node.get('nodeid'), NODE_MODE_ACTIVE)
+        except Exception:
+            log.exception("[get_nodes] could not read service modes; leaving them out")
         log.info('nodes=%s' % str(nodes))
         result = {'nodes': nodes}
         return pb2.message_get_nodes_response(**result)
@@ -1947,6 +1982,13 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
 
         log.info("[schedule_task] type=%s taskid=%s runid=%s jobid=%s nodeid=%s ttl_secs=%s",
                  _type, taskid, runid, jobid, nodeid, ttl_secs)
+
+        refusal = self._task_refusal(context.creds_userid, context.creds_role, _type, nodeid)
+        if refusal is not None:
+            log.warning("[schedule_task] REFUSED userid=%s type=%s nodeid=%s: %s",
+                        context.creds_userid, _type, nodeid, refusal)
+            return pb2.message_schedule_task_response(state=1, message=refusal)
+
         state, message = self.db.schedule_task(task)
         log.info("[schedule_task] result: state=%s message=%s taskid=%s", state, message, taskid)
 
@@ -1956,6 +1998,26 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         }
         return pb2.message_schedule_task_response(**result)
     
+    def _task_refusal(self, userid, role, task_type, nodeid):
+        """Why this task may not be scheduled, or ``None``.
+
+        Tasks start and stop server containers on other nodes for a client
+        run. Only the testbed's own machines ask for them; a user who could
+        would be able to start containers on any node, paused ones included.
+        Stopping a server is always allowed, so a run can clean up after a node
+        was put on standby; starting one on a standby node is refused, because
+        that node will not pick the task up.
+        """
+        machine_roles = (LeotestUserRoles.ADMIN.value, LeotestUserRoles.NODE.value,
+                         LeotestUserRoles.NODE_PRIV.value)
+        if role not in machine_roles and not self._is_leoscope_node_admin(userid):
+            return 'only testbed nodes can schedule tasks'
+        if not self._node_document_for_auth(nodeid):
+            return 'node with given id does not exist'
+        if task_type == pb2.task_type.Value('SERVER_START') and self._node_paused(nodeid):
+            return 'server node %s is on standby and cannot run experiments' % nodeid
+        return None
+
     @CheckToken(pb2.message_get_tasks_response, 
                 grpc.StatusCode.UNAUTHENTICATED, 
                 "Invalid token")     

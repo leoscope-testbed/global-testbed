@@ -32,6 +32,24 @@ while the artifact-size cap still is. The node's executor config sets a bridge
 network (``docker.execute.network``), which is the measurable case; a node that
 has been switched to host networking says so in the run report rather than
 silently letting an experiment past its owner's ceiling.
+
+What is checked while the run is going
+--------------------------------------
+
+* **This run**, every sample: its rates, its transfer and its collected data
+  against the policy (:func:`common.bandwidth_policy.evaluate`).
+* **The whole node**, every sample, when a rate cap applies and more than one
+  experiment is running: the rates of every LEOScope container added together,
+  because the owner's cap is for their link, not for each container. The run
+  that started last gives way (:func:`common.bandwidth_policy.evaluate_node`).
+* **The node record**, every ``REFRESH_EVERY_SECS``: the policy is read again,
+  so an owner who tightens it mid-run is obeyed within that time, and a node
+  that has been put on standby stops its measurement. The refresh is supplied by
+  the executor and may decide the run must stop; when it fails the last known
+  policy stays in force, so an orchestrator blip never stops a measurement.
+
+However a run is stopped, it is stopped with ``docker stop`` and the executor
+then archives and uploads everything collected up to that point.
 """
 
 import csv
@@ -46,6 +64,9 @@ from common import bandwidth_policy as bp
 # interval. Walking a directory is far more expensive than reading two
 # counters, and collected data grows over seconds, not milliseconds.
 ARTIFACT_SAMPLE_EVERY = 5
+
+# How often the node record (policy and service mode) is read again mid-run.
+REFRESH_EVERY_SECS = 30
 
 CSV_FIELDS = ("timestamp", "elapsed_secs", "interval_secs",
               "rx_bytes_total", "tx_bytes_total", "download_bps", "upload_bps",
@@ -130,9 +151,45 @@ class DockerStatsReader:
                     self.container_name)
             return None
 
+        return self._counters(stats)
+
+    @staticmethod
+    def _counters(stats):
+        networks = (stats or {}).get("networks") or {}
+        if not networks:
+            return None
         rx = sum(int(interface.get("rx_bytes") or 0) for interface in networks.values())
         tx = sum(int(interface.get("tx_bytes") or 0) for interface in networks.values())
         return {"rx_bytes": rx, "tx_bytes": tx}
+
+    def read_node(self):
+        """Counters for every running LEOScope experiment container on this node.
+
+        ``{name: {"rx_bytes", "tx_bytes", "started_at"}}``. Only containers
+        whose counters can be read are included (host networking hides them).
+        Returns ``None`` when the list cannot be read, and an empty mapping when
+        this run is the only experiment running, which is the usual case and
+        costs one cheap list call rather than a stats read.
+        """
+        try:
+            containers = self.docker_client.containers.list(
+                filters={"label": "leotest=true", "status": "running"})
+        except Exception as exc:
+            self.log.debug("[bandwidth] could not list the node's experiment containers: %s", exc)
+            return None
+        if len(containers) < 2:
+            return {}
+        readings = {}
+        for container in containers:
+            try:
+                counters = self._counters(self._stats(container))
+            except Exception:
+                continue
+            if counters is None:
+                continue
+            counters["started_at"] = ((container.attrs or {}).get("State") or {}).get("StartedAt") or ""
+            readings[container.name] = counters
+        return readings
 
 
 class BandwidthGuard:
@@ -153,12 +210,30 @@ class BandwidthGuard:
         seconds and returning True to stop. The default waits on the stop
         event, so a run that ends normally does not pay a last whole interval
         before its guard notices. Tests pass a waiter that drives a fake clock.
+    :param refresh: optional callable, called every ``refresh_every_secs``,
+        returning a mapping with an optional ``"policy"`` (the node's current
+        policy document) and an optional ``"stop"`` (``(reason_code, message)``
+        when the run must end now). It may raise; the guard then keeps going on
+        what it last knew. With a refresh the guard samples every run, even on
+        a node with no policy, so a limit added or a standby set mid-run is
+        acted on and the run's traffic is measured either way.
+    :param node_reader: optional callable returning the node's experiment
+        containers' counters, as :meth:`DockerStatsReader.read_node`.
+    :param own_name: this run's container name among ``node_reader``'s results.
     """
 
     def __init__(self, policy, stats_reader, stop_container, log,
                  artifact_dir=None, csv_path=None, now=datetime.now,
-                 monotonic_clock=monotonic, waiter=None):
+                 monotonic_clock=monotonic, waiter=None, refresh=None,
+                 refresh_every_secs=REFRESH_EVERY_SECS, node_reader=None, own_name=None):
         self.policy = bp.normalise(policy)
+        self.refresh = refresh
+        self.refresh_every_secs = refresh_every_secs
+        self.node_reader = node_reader
+        self.own_name = own_name
+        self._refresh_error_logged = False
+        self._node_state = bp.new_state()
+        self._node_previous = {}
         self.stats_reader = stats_reader
         self.stop_container = stop_container
         self.log = log
@@ -197,9 +272,13 @@ class BandwidthGuard:
         """Start sampling. Safe to call when the policy does nothing: it logs and returns."""
         limits = self.limits_now()
         if not bp.has_any_limit(self.policy):
-            self.log.info("[bandwidth] node has no bandwidth policy; the run is not limited")
-            return self
-        if not limits["enforced"]:
+            if self.refresh is None:
+                self.log.info("[bandwidth] node has no bandwidth policy; the run is not limited")
+                return self
+            self.log.info("[bandwidth] node has no bandwidth policy; measuring the run and "
+                          "re-reading the node every %ds in case that changes",
+                          self.refresh_every_secs)
+        elif not limits["enforced"]:
             self.log.info("[bandwidth] node policy is advisory (enforcement off); "
                           "sampling for the record but the run will not be stopped")
         else:
@@ -243,6 +322,7 @@ class BandwidthGuard:
         previous = baseline
         last_time = self._monotonic()
         started = last_time
+        last_refresh = last_time
         artifact_bytes = None
 
         while not self._stop_event.is_set():
@@ -299,6 +379,11 @@ class BandwidthGuard:
 
             verdict = bp.evaluate(limits, sample, self._state)
             if verdict is None:
+                verdict = self._check_node(limits, interval)
+            if verdict is None and now_mono - last_refresh >= self.refresh_every_secs:
+                last_refresh = now_mono
+                verdict = self._refresh()
+            if verdict is None:
                 continue
 
             reason_code, message = verdict
@@ -311,6 +396,55 @@ class BandwidthGuard:
                 self.log.exception("[bandwidth] could not stop the container after a policy breach")
             self._stop_event.set()
             break
+
+    def _check_node(self, limits, interval):
+        """The node-wide rate check, or ``None``. Only runs when a rate cap applies."""
+        if self.node_reader is None or not bp.has_rate_limit(limits):
+            self._node_previous = {}
+            return None
+        readings = self.node_reader()
+        if not readings:
+            # One experiment running (the per-run check covers it) or unreadable.
+            self._node_previous = {}
+            self._node_state = bp.new_state()
+            return None
+        download = upload = 0.0
+        compared = 0
+        for name, current in readings.items():
+            before = self._node_previous.get(name)
+            if before is None:
+                continue
+            compared += 1
+            download += max(0.0, (current["rx_bytes"] - before["rx_bytes"]) * 8.0 / interval)
+            upload += max(0.0, (current["tx_bytes"] - before["tx_bytes"]) * 8.0 / interval)
+        self._node_previous = readings
+        if compared < 2:
+            return None
+        rank = bp.newest_first_rank(
+            self.own_name, {name: reading.get("started_at") for name, reading in readings.items()})
+        return bp.evaluate_node(limits, {"download_bps": download, "upload_bps": upload,
+                                         "interval_secs": interval}, self._node_state, rank)
+
+    def _refresh(self):
+        """Read the node record again. Returns a stop verdict, or ``None``."""
+        if self.refresh is None:
+            return None
+        try:
+            update = self.refresh() or {}
+        except Exception as exc:
+            if not self._refresh_error_logged:
+                self._refresh_error_logged = True
+                self.log.warning("[bandwidth] could not re-read the node record (%s); keeping "
+                                 "the policy the run started with", exc)
+            return None
+        if update.get("policy") is not None:
+            policy = bp.normalise(update["policy"])
+            if policy != self.policy:
+                self.log.info("[bandwidth] the node's policy changed during the run; applying "
+                              "it from now on: %s", "; ".join(bp.describe(policy)) or "no limits")
+                self.policy = policy
+                self.interval = policy["enforcement"]["sample_interval_secs"]
+        return update.get("stop")
 
     # ------------------------------------------------------------------
     def _write_csv_header(self):

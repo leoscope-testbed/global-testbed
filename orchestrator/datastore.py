@@ -473,6 +473,19 @@ class LeotestDatastoreMongo:
         mode = (doc or {}).get('mode') or NODE_MODE_ACTIVE
         return mode if mode in NODE_MODES else NODE_MODE_ACTIVE
 
+    def get_node_service_modes(self, nodeids):
+        """``{nodeid: mode}`` for each of ``nodeids``, in one query. Unknown means active."""
+        nodeids = [nodeid for nodeid in nodeids if nodeid]
+        modes = {nodeid: NODE_MODE_ACTIVE for nodeid in nodeids}
+        if not nodeids:
+            return modes
+        with self.client.start_session() as session:
+            for doc in self._node_service.find({'nodeid': {'$in': nodeids}},
+                                               {'_id': 0, 'nodeid': 1, 'mode': 1}, session=session):
+                mode = doc.get('mode') or NODE_MODE_ACTIVE
+                modes[doc['nodeid']] = mode if mode in NODE_MODES else NODE_MODE_ACTIVE
+        return modes
+
     def promote_activating_node(self, nodeid, heartbeat_at):
         """The node joined after its activation was requested: mark it active.
 

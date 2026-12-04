@@ -519,6 +519,9 @@ message _node {
     optional string last_status_change = 14;
     optional string bandwidth_limits_json = 15;
     optional string availability_history_json = 16;
+    // "active", "standby" or "activating", from the website's node_service
+    // record. Filled in by get_nodes; a node's executor reads it mid-run.
+    optional string service_mode = 17;
 }
 
 message message_register_node {

@@ -88,6 +88,11 @@ REASON_BANDWIDTH_RATE_EXCEEDED = bandwidth_policy.REASON_BANDWIDTH_RATE_EXCEEDED
 REASON_BANDWIDTH_VOLUME_EXCEEDED = bandwidth_policy.REASON_BANDWIDTH_VOLUME_EXCEEDED
 REASON_ARTIFACT_SIZE_EXCEEDED = bandwidth_policy.REASON_ARTIFACT_SIZE_EXCEEDED
 
+# The node was put on standby (its Starlink service paused) while a run was
+# going. The run is stopped like a policy stop -- STOPPED, results kept -- but it
+# is not a bandwidth limit, so it is not one of LIMIT_REASONS.
+REASON_NODE_ON_STANDBY = "NODE_ON_STANDBY"
+
 LIMIT_REASONS = (REASON_BANDWIDTH_RATE_EXCEEDED,
                  REASON_BANDWIDTH_VOLUME_EXCEEDED,
                  REASON_ARTIFACT_SIZE_EXCEEDED)
