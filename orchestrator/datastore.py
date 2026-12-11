@@ -20,6 +20,7 @@ from common.user import LeotestUser, LeotestUserRoles
 from common.node import LeotestNode
 from common.utils import time_now
 from common import access_policy as ap
+from common import research_access as ra
 
 logging.basicConfig(
     level=logging.INFO, 
@@ -61,13 +62,13 @@ class LeotestDatastoreMongo:
         # exactly one change itself: a node that was being activated becomes
         # active on its first heartbeat after activation was requested.
         self._node_service = self.db["node_service"]
-        # The monthly access plan (see common.access_policy). The website owns
-        # the settings, months and seats; the orchestrator reads them to decide
-        # who may schedule, and owns job_holds: the experiments its observer
-        # pauses for a day.
-        self._access_settings = self.db[ap.SETTINGS_COLLECTION]
-        self._access_cycles = self.db[ap.CYCLES_COLLECTION]
-        self._access_seats = self.db[ap.SEATS_COLLECTION]
+        # Research access (see common.research_access). The website owns the
+        # settings and the wallets; the orchestrator reads them to decide who
+        # may schedule, and owns job_holds: the experiments its observer pauses
+        # for a day.
+        self._access_settings = self.db[ra.SETTINGS_COLLECTION]
+        self._access_wallets = self.db[ra.WALLETS_COLLECTION]
+        self._access_ledger = self.db[ra.LEDGER_COLLECTION]
         self._job_holds = self.db[ap.HOLDS_COLLECTION]
 
         self._jobs.create_index('expire_at', expireAfterSeconds=0)
@@ -550,43 +551,61 @@ class LeotestDatastoreMongo:
         return (doc or {}).get('mode_history') or []
 
     # ------------------------------------------------------------------
-    # the monthly access plan (read-only here, except job_holds)
+    # research access (read-only here, except job_holds)
     # ------------------------------------------------------------------
     def get_access_settings(self):
-        """The switches the orchestrator acts on. Everything is off until an admin turns it on."""
+        """The settings the orchestrator acts on. Everything is off until an admin turns it on.
+
+        Until the website has stored the research access settings, the fair
+        share settings of the old monthly plan still apply, and access is not
+        required.
+        """
         with self.client.start_session() as session:
-            doc = self._access_settings.find_one({'_id': ap.SETTINGS_ID}, session=session) or {}
+            doc = self._access_settings.find_one({'_id': ra.SETTINGS_ID}, session=session)
+            if doc is None:
+                legacy = self._access_settings.find_one({'_id': ra.LEGACY_SETTINGS_ID}, session=session) or {}
+                doc = {'fair_share_enabled': legacy.get('fair_share_enabled'),
+                       'default_daily_data_budget_bytes': legacy.get('default_daily_data_budget_bytes')}
         budget = doc.get('default_daily_data_budget_bytes')
+        grace = doc.get('contributor_grace_days')
         return {
             'access_required': bool(doc.get('access_required')),
             'fair_share_enabled': bool(doc.get('fair_share_enabled')),
             'default_daily_data_budget_bytes': budget if isinstance(budget, int) and budget > 0 else None,
+            'required_since': doc.get('required_since'),
+            'transition_until': doc.get('transition_until'),
+            'contributor_grace_days': grace if isinstance(grace, int) and grace >= 0
+            else ra.DEFAULT_CONTRIBUTOR_GRACE_DAYS,
         }
 
-    def access_month_offered(self, cycle):
-        """Whether ``cycle`` was announced. Only an announced month can require anything."""
+    def research_access_facts(self, now, settings=None):
+        """:class:`common.research_access.AccessFacts` for ``now``, read in a few queries."""
+        settings = settings or self.get_access_settings()
         with self.client.start_session() as session:
-            return self._access_cycles.find_one({'cycle': cycle}, {'_id': 1}, session=session) is not None
-
-    def access_groups(self, cycle):
-        """``(exempt, contributors, subscribed)``: the group ids with each kind of access to ``cycle``.
-
-        A contributor hosts a node that still exists, funded ``hosted`` or
-        ``volunteer``, and is credited to them.
-        """
-        with self.client.start_session() as session:
+            admins = {str(doc['id']).strip().lower() for doc in self._users.find(
+                {'role': LeotestUserRoles.ADMIN.value}, {'_id': 0, 'id': 1}, session=session) if doc.get('id')}
+            memberships = {doc['userid']: doc['group_id'] for doc in self._group_members.find(
+                {}, {'_id': 0, 'userid': 1, 'group_id': 1}, session=session)
+                if doc.get('userid') and doc.get('group_id')}
             exempt = {doc['group_id'] for doc in self._research_groups.find(
                 {'access_exempt': True}, {'_id': 0, 'group_id': 1}, session=session) if doc.get('group_id')}
-            existing = {doc['nodeid'] for doc in self._nodes.find({}, {'_id': 0, 'nodeid': 1}, session=session)
-                        if doc.get('nodeid')}
-            contributors = {doc['contributor_group_id'] for doc in self._node_service.find(
+            owners = {doc['nodeid']: doc.get('owner') for doc in self._nodes.find(
+                {}, {'_id': 0, 'nodeid': 1, 'owner': 1}, session=session) if doc.get('nodeid')}
+            records = list(self._node_service.find(
                 {'funding': {'$in': list(ap.CONTRIBUTOR_FUNDINGS)}},
-                {'_id': 0, 'nodeid': 1, 'contributor_group_id': 1}, session=session)
-                if doc.get('contributor_group_id') and doc.get('nodeid') in existing}
-            subscribed = {doc['group_id'] for doc in self._access_seats.find(
-                {'cycle': cycle, 'status': ap.SEAT_ACTIVE}, {'_id': 0, 'group_id': 1}, session=session)
-                if doc.get('group_id')}
-        return exempt, contributors, subscribed
+                {'_id': 0, 'nodeid': 1, 'funding': 1, 'contributor_group_id': 1, 'contribution_status': 1,
+                 'contribution_status_at': 1}, session=session))
+            wallets = list(self._access_wallets.find({}, {'_id': 0}, session=session))
+            # A wallet whose last change was cut short is behind its ledger: read its newest entries.
+            recent = list(self._access_ledger.find(
+                {'created_at': {'$gte': now - datetime.timedelta(days=2)}},
+                {'_id': 0, 'wallet_id': 1, 'seq': 1, 'state': 1}, session=session))
+            users = []
+            if isinstance(settings.get('transition_until'), datetime.datetime) and settings['transition_until'] > now:
+                users = list(self._users.find({}, {'_id': 0, 'id': 1, 'created_at': 1}, session=session))
+        return ra.build_facts(settings, now, admins=admins, memberships=memberships, exempt_groups=exempt,
+                              node_records=records, node_owners=owners, wallets=wallets,
+                              recent_entries=recent, users=users)
 
     def admin_userids(self):
         """Lower-cased ids of every admin account."""

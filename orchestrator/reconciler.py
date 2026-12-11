@@ -215,7 +215,7 @@ class JobReconciler:
                     if occurrence in reported:
                         continue
                     if paused_at(occurrence) or held_at(occurrence):
-                        # The node was on standby, or the access plan paused this
+                        # The node was on standby, or research access paused this
                         # experiment that day: it did not run on purpose, so this
                         # occurrence was not missed and is not reported as such.
                         continue
@@ -241,7 +241,7 @@ class JobReconciler:
         return lambda when: paused(nodeid, when, history)
 
     def _hold_lookup(self, jobid):
-        """``when -> bool``: was ``jobid`` paused by the access plan then. Never, for a store that cannot tell."""
+        """``when -> bool``: was ``jobid`` paused by research access or the fair share then. Never, for a store that cannot tell."""
         periods_of = getattr(self.db, "hold_periods", None)
         if periods_of is None:
             return lambda when: False

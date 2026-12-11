@@ -33,6 +33,7 @@ from common import bandwidth_policy as bwp
 from orchestrator.reconciler import JobReconciler
 from orchestrator.access_observer import AccessObserver, held_job_ids
 from common import access_policy as ap
+from common import research_access as ra
 
 logging.basicConfig(
     level=logging.INFO,
@@ -243,65 +244,71 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
         return role == LeotestUserRoles.ADMIN.value or self._is_leoscope_node_admin(userid)
 
     def _access_refusal(self, userid, role, nodeid, job_type, schedule, start_date, end_date, length_secs):
-        """Why the monthly access plan refuses this experiment, or ``None``.
+        """Why research access or the fair share refuses this experiment, or ``None``.
 
         Two rules, each switched on by the admins on the website:
 
-        * access: in a month that was announced, the user's group must host a
-          node, have subscribed, or be exempt. A node's owner may always use
-          their own node;
+        * research access (:mod:`common.research_access`): the owner must be a
+          contributor, have active paid access (their group's or their own),
+          be covered by the transition, or be in an exempt group, on the day
+          the experiment first runs. A node's owner may always use their own
+          node;
         * fair share: on a fully booked day, a group may not schedule more than
           an equal share of the node's day (checked for the next few days; the
           access observer looks after the days after).
 
-        Admins are never refused. A rule that cannot be checked because of a
-        database error lets the experiment through and is logged: the observer
-        pauses it on its next pass if it should not run.
+        Admins are never refused. When research access is required but cannot
+        be checked (a database error), the experiment is refused: nobody gets
+        in because a check failed. A fair-share calculation that fails lets the
+        experiment through and is logged; the observer pauses it if needed.
         """
+        if self._is_admin_caller(userid, role):
+            return None
         try:
             settings = self.db.get_access_settings()
             if not (settings['access_required'] or settings['fair_share_enabled']):
                 return None
-            if self._is_admin_caller(userid, role) or \
-                    str(userid or '').strip().lower() in self.db.admin_userids():
-                return None
-            membership = self.db.get_group_membership(userid) or {}
-            group_id = membership.get('group_id')
             now = time_now()
+            facts = self.db.research_access_facts(now, settings)
+        except Exception:
+            log.exception("[schedule_job] could not read research access for userid=%s nodeid=%s; refusing",
+                          userid, nodeid)
+            return ('LEOScope could not check your research access just now, so the experiment was not '
+                    'scheduled. Please try again in a minute.')
+        if ra.normalise_userid(userid) in facts.admins:
+            return None
+        group_id = facts.group_of(userid)
+        if group_id in facts.exempt_groups:
+            return None
+
+        try:
+            first = max(now, je.parse_utc(start_date))
+        except (TypeError, ValueError, OverflowError):
+            first = now
+        node_doc = self._node_document_for_auth(nodeid) or {}
+        if settings['access_required']:
+            source = facts.decide(userid, first, node_owner=node_doc.get('owner'))
+            if source == ra.SOURCE_NONE:
+                return ra.no_access_message(group_id, ra.has_credits(facts, userid))
+
+        if settings['fair_share_enabled']:
             try:
-                first = max(now, je.parse_utc(start_date))
-            except (TypeError, ValueError, OverflowError):
-                first = now
-            cycle = ap.cycle_of(first)
-            exempt, contributors, subscribed = self.db.access_groups(cycle)
-            if group_id in exempt:
-                return None
-
-            node_doc = self._node_document_for_auth(nodeid) or {}
-            if settings['access_required'] and not self._same_user(node_doc.get('owner'), userid):
-                status = ap.access_status(group_id, required=True, offered=self.db.access_month_offered(cycle),
-                                          exempt=exempt, contributors=contributors, subscribed=subscribed)
-                if not ap.may_use(status):
-                    return ap.no_access_message(cycle, group_id)
-
-            if settings['fair_share_enabled']:
                 profile = self.db.get_node_profile(nodeid) or {}
                 zone = profile.get('timezone') or 'UTC'
-                admins = self.db.admin_userids()
                 new_spec = ap.job_spec({'id': 'new', 'nodeid': nodeid, 'userid': userid, 'group_id': group_id,
                                         'type': job_type, 'schedule': schedule, 'start_date': start_date,
                                         'end_date': end_date, 'length_secs': length_secs})
-                others = [ap.job_spec(doc, exempt=(str(doc.get('userid') or '').strip().lower() in admins
-                                                   or doc.get('group_id') in exempt))
+                others = [ap.job_spec(doc, exempt=(ra.normalise_userid(doc.get('userid')) in facts.admins
+                                                   or doc.get('group_id') in facts.exempt_groups))
                           for doc in self.db.list_jobs_for_access() if doc.get('nodeid') == nodeid]
                 today = now.replace(hour=0, minute=0, second=0, microsecond=0)
                 days = [ap.day_of(today + timedelta(days=i)) for i in range(ap.FAIR_SHARE_HORIZON_DAYS)]
                 held = {(hold['jobid'], hold['day']) for hold in
                         self.db.active_holds([spec['jobid'] for spec in others], from_day=days[0])}
                 return ap.schedule_refusal(new_spec, others, days, now, zone=zone, held=held)
-        except Exception:
-            log.exception("[schedule_job] could not check the access plan for userid=%s nodeid=%s; "
-                          "letting the experiment through", userid, nodeid)
+            except Exception:
+                log.exception("[schedule_job] could not check the fair share for userid=%s nodeid=%s; "
+                              "letting the experiment through", userid, nodeid)
         return None
 
     @CheckToken(pb2.message_update_global_config_response, 
@@ -1312,12 +1319,12 @@ class LeotestOrchestratorGrpc(pb2_grpc.LeotestOrchestrator):
             return pb2.message_get_jobs_by_nodeid_response(exists=False)
 
         exists, jobs = self.db.get_jobs_by_nodeid(nodeid=nodeid)
-        # Experiments paused by the access plan are left out of the node's own
+        # Experiments paused (research access, fair share) are left out of the node's own
         # list while their next run falls on a paused day (see access_observer).
         if exists and context.creds_userid == nodeid:
             held = self._held_for_node(nodeid, jobs)
             if held:
-                log.info("[get_jobs_by_nodeid] nodeid=%s: %d job(s) paused by the access plan: %s",
+                log.info("[get_jobs_by_nodeid] nodeid=%s: %d job(s) paused (access or fair share): %s",
                          nodeid, len(held), sorted(held))
                 jobs = [job for job in jobs if job.jobid not in held]
                 exists = bool(jobs)

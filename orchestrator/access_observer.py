@@ -3,15 +3,17 @@
 Runs inside the orchestrator, beside the reconciler, once a minute. For today
 and tomorrow (UTC) it works out which experiments are paused and why:
 
-* ``no_access``  -- the group has no access to the testbed that month (the
-                    admins require it, the month was announced, and the group
-                    neither hosts a node nor subscribed);
+* ``no_access``  -- the owner has no research access that day (the admins
+                    require it, and the owner is not a contributor, has no
+                    active paid access, personally or through their group,
+                    and is not covered by the transition);
 * ``data_share`` -- the group has used its equal part of the node's daily data
                     budget (today only: tomorrow starts afresh);
 * ``time_share`` -- the node's day is fully booked and the group scheduled
                     more than an equal share of it.
 
-The rules are :mod:`common.access_policy`. Each pause is a ``job_holds``
+The rules are :mod:`common.research_access` (who has access) and
+:mod:`common.access_policy` (the fair share). Each pause is a ``job_holds``
 record for one experiment and one day. The orchestrator leaves a paused
 experiment out of the job list it hands the node, but only while the
 experiment's *next* fire time falls on a paused day, so a pause starts after
@@ -19,7 +21,10 @@ the last run of the day before and ends exactly at midnight. The website emails
 people about new pauses.
 
 Admins' experiments, and those of exempt groups, are never paused. A node's
-owner may always use their own node, whatever their group's access.
+owner may always use their own node, whatever their group's access. Access
+that runs out pauses the experiments from the first day it no longer covers;
+they are kept, and run again from the day access is active again. A run
+already going is never stopped.
 """
 
 import logging
@@ -28,6 +33,7 @@ from datetime import datetime, timedelta
 
 from common import access_policy as ap
 from common import config as cfg
+from common import research_access as ra
 
 log = logging.getLogger(__name__)
 
@@ -82,21 +88,17 @@ class AccessObserver:
         return {key: value[0] for key, value in wanted.items()}
 
     def _wanted(self, now, days, settings):
-        admins = self.db.admin_userids()
+        facts = self.db.research_access_facts(now, settings)
         nodes = self.db.node_access_profiles()
         docs = self.db.list_jobs_for_access()
-        groups_by_cycle = {}
         wanted = {}
+        exempt_groups = facts.exempt_groups
 
         for day in days:
-            cycle = ap.cycle_of(ap.day_start(day))
-            if cycle not in groups_by_cycle:
-                groups_by_cycle[cycle] = (self.db.access_groups(cycle), self.db.access_month_offered(cycle))
-            (exempt_groups, contributors, subscribed), offered = groups_by_cycle[cycle]
-
+            day_from, day_to = ra.day_bounds(day)
             specs = []
             for doc in docs:
-                exempt = (str(doc.get('userid') or '').strip().lower() in admins
+                exempt = (ra.normalise_userid(doc.get('userid')) in facts.admins
                           or (doc.get('group_id') or None) in exempt_groups)
                 spec = ap.job_spec(doc, exempt=exempt)
                 zone = (nodes.get(spec['nodeid']) or {}).get('timezone') or 'UTC'
@@ -105,21 +107,20 @@ class AccessObserver:
 
             if settings['access_required']:
                 for spec in specs:
-                    if spec['exempt'] or self._owns(nodes, spec):
+                    if spec['exempt']:
                         continue
-                    status = ap.access_status(spec['group_id'], required=True, offered=offered,
-                                              exempt=exempt_groups, contributors=contributors,
-                                              subscribed=subscribed)
-                    if not ap.may_use(status):
+                    owner = (nodes.get(spec['nodeid']) or {}).get('owner')
+                    source = facts.decide(spec['userid'], day_from, day_to, node_owner=owner)
+                    if source == ra.SOURCE_NONE:
                         wanted[(spec['jobid'], day)] = (ap.HOLD_NO_ACCESS,
-                                                        ap.no_access_message(cycle, spec['group_id']), spec)
+                                                        self._no_access_detail(facts, spec), spec)
 
             if settings['fair_share_enabled']:
                 by_node = {}
                 for spec in specs:
                     if (spec['jobid'], day) not in wanted:
                         by_node.setdefault(spec['nodeid'], []).append(spec)
-                exempt_keys = set(exempt_groups) | {ap.group_key(None, userid) for userid in admins}
+                exempt_keys = set(exempt_groups) | {ap.group_key(None, userid) for userid in facts.admins}
                 for nodeid, node_specs in by_node.items():
                     profile = nodes.get(nodeid)
                     if not profile or profile['mode'] != 'active':
@@ -141,9 +142,8 @@ class AccessObserver:
         return wanted
 
     @staticmethod
-    def _owns(nodes, spec):
-        owner = (nodes.get(spec['nodeid']) or {}).get('owner')
-        return bool(owner) and str(owner).strip().lower() == str(spec['userid'] or '').strip().lower()
+    def _no_access_detail(facts, spec):
+        return ra.no_access_message(facts.group_of(spec['userid']), ra.has_credits(facts, spec['userid']))
 
 
 def held_job_ids(db, jobs, nodeid, now, zone):
